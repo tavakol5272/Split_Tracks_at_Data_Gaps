@@ -1,66 +1,44 @@
 {
   "version": "1.2",
-  "settings": [
-    {
-      "id": "auxiliary-file-a",
-      "name": "Personalization",
-      "description": "You can personalize the app by providing a file",
-      "type": "USER_FILE"
-    }
-  ],
+  "settings": [],
   "dependencies": {
     "R": [
-      {
-        "name": "shiny"
-      },
-      {
-        "name": "sf"
-      },
-      {
-       "remotes": "install_git('https://gitlab.com/bartk/move2.git')"
-      }
+      { "name": "shiny" },
+      { "name": "move2" },
+      { "name": "sf" },
+      { "name": "dplyr" },
+      { "name": "ggplot2" },
+      { "name": "units" },
+      { "name": "DT" },
+      { "name": "shinycssloaders" },
+      { "name": "shinybusy" }
     ]
   },
-  "providedAppFiles": [
-    {
-      "settingId": "auxiliary-file-a",
-      "from": "data/auxiliary/user-files/provided-app-files/auxiliary-file-a/sample.txt"
-    }
-  ],
   "license": {
     "key": "MIT"
   },
   "language": "eng",
   "keywords": [
-    "example",
-    "template"
+    "shiny",
+    "gaps",
+    "missing data",
+    "split tracks",
+    "segmentation",
+    "fix rate",
+    "time lag",
+    "duty cycle",
+    "data cleaning"
   ],
   "people": [
     {
-      "firstName": "Charles",
+      "firstName": "Nafiseh",
       "middleInitials": null,
-      "lastName": "Darwin",
-      "email": "creator@example.com",
-      "roles": [
-        "author",
-        "creator"
-      ],
-      "orcid": null,
-      "affiliation": null,
-      "affiliationRor": null
-    }
-  ],
-  "funding": [
-    {
-      "name": "funder name",
-      "comment": "grant for App"
-    }
-  ],
-  "references": [
-    {
-      "type": "IsDescribedBy",
-      "note": "Darwin, C. 1900. The creation. Journal XY. 1-2",
-      "url": "https://anylink.xyz"
+      "lastName": "Tavakol",
+      "email": "ntavakol@ab.mpg.de",
+      "roles": ["author", "creator"],
+      "orcid": "0000-0003-3674-4784",
+      "affiliation": "Max-Planck-Institute of Animal Behavior",
+      "affiliationRor": "https://ror.org/026stee22"
     }
   ]
 }
