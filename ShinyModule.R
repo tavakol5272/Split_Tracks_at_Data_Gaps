@@ -21,7 +21,6 @@ GAP_WINDOW_CHOICES <- c("24 hours" = 24, "48 hours" = 48, "7 days" = 168, "1 mon
 BURST_MAX_S    <- 60            # time lags shorter than this can be fixes within one burst (seconds)
 BURST_MIN_PER_DAY <- 6          # bursts: at least this many longer lags per day on average
 WARN_RES_FACTOR <- 5            # warn if the gap length is less than this many times the resolution
-CURVE_POINTS    <- 60           # number of gap lengths evaluated for the threshold curve
 PLOT_TEXT_SIZE  <- 16           # base font size of the plots (axis text, titles, legends)
 # time units of the gap settings, in hours (a month is counted as 30 days)
 UNIT_H <- c(seconds = 1 / 3600, minutes = 1 / 60, hours = 1, days = 24, weeks = 24 * 7, months = 24 * 30)
@@ -286,7 +285,7 @@ format_table <- function(df, digits = NULL) {
 # readable labels for log time axes (values in hours)
 time_breaks_h <- c(1 / 3600, 10 / 3600, 1 / 60, 10 / 60, 1, 6, 24, 24 * 7, 24 * 30, 24 * 365)
 time_labels   <- c("1 s", "10 s", "1 min", "10 min", "1 h", "6 h", "1 day", "1 week", "30 days", "1 year")
-# finer labelled breaks, used for the wide x axis of the threshold curve
+# finer labelled breaks, used for the wide x axis of the histogram
 time_breaks_fine_h <- c(1 / 3600, 10 / 3600, 1 / 60, 5 / 60, 15 / 60, 0.5, 1, 2, 6, 12, 24, 48,
                         24 * 7, 24 * 14, 24 * 30, 24 * 91, 24 * 365)
 time_labels_fine   <- c("1 s", "10 s", "1 min", "5 min", "15 min", "30 min", "1 h", "2 h", "6 h", "12 h",
@@ -309,51 +308,6 @@ format_duration <- function(h) {
   paste(signif(h / 24, 3), "days")
 }
 
-# Short version of the per-track summary for the screen (the CSV keeps all columns)
-short_overview <- function(ts) {
-  dur <- function(h) vapply(h, format_duration, character(1))
-  data.frame(
-    "Track"                 = ts$track,
-    "Resolution"            = format_resolution(ts$resolution_h * 3600, ts$burst_interval_h * 3600),
-    "Suggested gap length"  = dur(ts$suggested_h),
-    "Splitting gaps"        = ts$n_split,
-    "Scheduled gaps"        = ts$n_scheduled,
-    "Segments (small)"      = paste0(ts$n_segments, " (", ts$n_small, ")"),
-    "Check"                 = ifelse(ts$close_to_res,
-                                     paste0("gap length < ", WARN_RES_FACTOR, " x resolution"), "ok"),
-    check.names = FALSE
-  )
-}
-
-# Number of segments for a range of possible gap lengths (the threshold curve).
-# Uses the same rules as detect_gaps(): scheduled gaps do not split if
-# ignore_scheduled is set.
-threshold_curve <- function(pts, tstats, tracks, s, n = CURVE_POINTS) {
-  d  <- filter(pts, track %in% tracks, !is.na(lag_s), lag_s > 0)
-  ts <- filter(tstats, track %in% tracks)
-  if (nrow(d) == 0) return(NULL)
-  lo <- suppressWarnings(min(ts$res_s, na.rm = TRUE))
-  if (!is.finite(lo)) lo <- min(d$lag_s)
-  hi <- max(d$lag_s) * 1.05
-  if (hi <= lo) return(NULL)
-  grid  <- 10^seq(log10(lo), log10(hi), length.out = n)
-  span  <- setNames(as.numeric(difftime(ts$end, ts$start, units = "days")), ts$track)
-  by_track <- split(d[, c("time", "lag_s")], d$track)
-  segs <- vapply(grid, function(x) {
-    sum(vapply(names(by_track), function(t) {
-      l <- by_track[[t]]$lag_s
-      cand    <- l > x
-      n_split <- sum(cand)
-      if (isTRUE(s$ignore_scheduled) && sum(cand) >= 2) {
-        n_split <- n_split - sum(find_scheduled(by_track[[t]]$time[cand], l[cand],
-                                                rep(TRUE, sum(cand)), span[[t]]) > 0)
-      }
-      1 + n_split
-    }, numeric(1)))
-  }, numeric(1))
-  data.frame(x_h = grid / 3600, segments = segs)
-}
-
 # Resolution of the shown tracks as text: one value, or the range
 resolution_text <- function(ts) {
   txt <- unique(format_resolution(ts$res_s, ts$burst_s))
@@ -364,94 +318,7 @@ resolution_text <- function(ts) {
   txt
 }
 
-# Plot of the threshold curve: how many segments for each possible gap length
-# cd_alt (optional): the curve if scheduled gaps were split, shown when they are not split
-plot_threshold_curve <- function(cd, res, tracks, s, cd_alt = NULL) {
-  if (is.null(cd)) {
-    return(ggplot() + annotate("text", x = 0, y = 0, label = "No time lags to show.", size = PLOT_TEXT_SIZE / 3) + theme_void())
-  }
-  one   <- length(tracks) == 1
-  ts    <- filter(res$track_stats, track %in% tracks)
-  n_now <- sum(filter(res$track_summary, track %in% tracks)$n_segments)
-  close <- WARN_RES_FACTOR * min(ts$res_s, na.rm = TRUE) / 3600
-  sched <- filter(res$all_gaps, track %in% tracks,
-                  gap_type %in% c("scheduled (no split)", "split (scheduled)"))
-  show_alt <- nrow(sched) > 0 && !is.null(cd_alt)
-  y_all <- c(cd$segments, if (show_alt) cd_alt$segments)
-  y_lo  <- min(y_all) * 0.9
-  y_hi  <- max(y_all) * 1.1
-
-  # legend entries: lines (colour + line type) and areas (fill)
-  ln  <- legend_lines()
-  ar  <- legend_areas()
-  lab_curve <- "Number of segments with your settings"
-  ln$add(lab_curve, "grey15", "solid")
-  areas <- data.frame(xmin = min(cd$x_h), xmax = close, ymin = y_lo, ymax = y_hi,
-                      lab = paste0("Less than ", WARN_RES_FACTOR, " x the resolution (avoid)"))
-  ar$add(areas$lab, "grey40", 0.12)
-  if (nrow(sched) > 0) {
-    # one band per range of scheduled gap lengths: the ranges of the patterns
-    # (per track) are merged where they overlap, so e.g. an evening break of 1 h
-    # and a night-time switch-off of 6 h give two separate bands.
-    # Bands are widened a little so a narrow range stays visible.
-    pr <- sched %>%
-      group_by(track, sched_pattern) %>%
-      summarise(lo = min(duration_h) / 1.04, hi = max(duration_h) * 1.04, .groups = "drop") %>%
-      arrange(lo)
-    band <- cumsum(c(1, pr$lo[-1] > cummax(pr$hi)[-nrow(pr)]))
-    bands <- pr %>%
-      mutate(band = band) %>%
-      group_by(band) %>%
-      summarise(xmin = min(lo), xmax = max(hi), .groups = "drop")
-    len <- vapply(seq_len(nrow(bands)), function(i) {
-      d <- sched$duration_h[sched$duration_h >= bands$xmin[i] & sched$duration_h <= bands$xmax[i]]
-      rng <- range(d)
-      if (diff(rng) < 0.05 * rng[1]) format_duration(rng[1])
-      else paste(format_duration(rng[1]), "to", format_duration(rng[2]))
-    }, character(1))
-    lab <- paste0(nrow(sched), " scheduled gaps (", paste(len, collapse = "; "), "), ",
-                  if (isTRUE(s$ignore_scheduled)) "not split" else "split")
-    areas <- rbind(areas, data.frame(xmin = bands$xmin, xmax = bands$xmax,
-                                     ymin = y_lo, ymax = y_hi, lab = lab))
-    ar$add(lab, "#0072B2", 0.2)
-  }
-  vl <- data.frame(x = numeric(0), lab = character(0))
-  if (is_set(s$gap_h)) {
-    lab <- paste0("Your gap length (", format_duration(s$gap_h), ") -> ", n_now,
-                  if (n_now == 1) " segment" else " segments")
-    vl <- rbind(vl, data.frame(x = s$gap_h, lab = lab)); ln$add(lab, "red", "solid")
-  }
-  if (one && !is.na(ts$suggested_s)) {
-    lab <- paste0("Suggested gap length (", format_duration(ts$suggested_s / 3600), ")")
-    vl <- rbind(vl, data.frame(x = ts$suggested_s / 3600, lab = lab)); ln$add(lab, "black", "dashed")
-  }
-  lab_alt <- "Number of segments if the scheduled gaps were split"
-  if (show_alt) ln$add(lab_alt, "#0072B2", "longdash")
-
-  p <- ggplot(cd, aes(x_h, segments)) +
-    geom_rect(data = areas, aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax, fill = lab),
-              inherit.aes = FALSE)
-  if (show_alt) {
-    p <- p + geom_step(data = mutate(cd_alt, lab = lab_alt), aes(colour = lab, linetype = lab), linewidth = 0.8)
-  }
-  p <- p +
-    geom_step(data = mutate(cd, lab = lab_curve), aes(colour = lab, linetype = lab), linewidth = 0.9) +
-    geom_vline(data = vl, aes(xintercept = x, colour = lab, linetype = lab), linewidth = 0.8,
-               key_glyph = "path") +
-    ln$scales() + ar$scale() +
-    scale_time_log10("x", fine = TRUE) +
-    scale_y_log10(labels = function(x) format(x, big.mark = ",", scientific = FALSE, trim = TRUE),
-                  minor_breaks = as.vector(c(2, 3, 5) %o% 10^(0:7))) +
-    plot_theme()
-  cap <- if (is_set(s$gap_h)) "Flat parts of the black line are safe choices: every value there gives the same result."
-         else "No gap length set yet: choose one from a flat part of the black line."
-  p + labs(x = "Split at gaps longer than (log scale)", y = "Number of segments (log scale)",
-           title = paste0(if (one) tracks else ALL_TRACKS, "  -  resolution: ", resolution_text(ts)),
-           caption = cap)
-}
-
-# Helpers to build legends with a fixed order: lines (colour + line type, merged
-# into one legend) and areas (fill colour with transparency)
+# Helper to build a legend of lines (colour + line type, merged into one legend)
 legend_lines <- function() {
   e <- new.env(); e$lab <- character(0); e$col <- character(0); e$lty <- character(0)
   list(add = function(lab, col, lty) { e$lab <- c(e$lab, lab); e$col <- c(e$col, col); e$lty <- c(e$lty, lty) },
@@ -460,14 +327,6 @@ legend_lines <- function() {
          scale_linetype_manual(values = setNames(e$lty, e$lab), breaks = e$lab, name = NULL),
          guides(colour = guide_legend(order = 1, ncol = 2, byrow = TRUE),
                 linetype = guide_legend(order = 1, ncol = 2, byrow = TRUE))))
-}
-legend_areas <- function() {
-  e <- new.env(); e$lab <- character(0); e$col <- character(0)
-  list(add = function(lab, col, alpha) {
-         e$lab <- c(e$lab, lab); e$col <- c(e$col, grDevices::adjustcolor(col, alpha.f = alpha)) },
-       scale = function() list(
-         scale_fill_manual(values = setNames(e$col, e$lab), breaks = e$lab, name = NULL),
-         guides(fill = guide_legend(order = 2, ncol = 2, byrow = TRUE))))
 }
 
 # Common look of all plots: larger text, axis labels about as large as the other text
@@ -519,8 +378,6 @@ plot_lag_hist <- function(res, tracks, s) {
 
   one <- length(tracks) == 1
   ts  <- filter(res$track_summary, track %in% tracks)
-  gl  <- filter(res$all_gaps, track %in% tracks)
-  n_sched_ns <- sum(gl$gap_type == "scheduled (no split)")
   y_max <- max(b$ymax)
   p <- ggplot(b) +
     geom_rect(aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax, fill = gap_type),
@@ -536,25 +393,23 @@ plot_lag_hist <- function(res, tracks, s) {
   vl <- data.frame(x = numeric(0), lab = character(0))
   if (is_set(s$gap_h)) {
     n_seg <- sum(ts$n_segments)
-    lab <- paste0("Your gap length (", format_duration(s$gap_h), "): ", nrow(gl),
-                  if (nrow(gl) == 1) " gap is longer -> " else " gaps are longer -> ",
-                  n_seg, if (n_seg == 1) " segment" else " segments",
-                  if (n_sched_ns > 0) paste0(" (", n_sched_ns, " scheduled gaps not split)"))
+    lab <- paste0("Your gap length (", format_duration(s$gap_h), "): ",
+                  n_seg, if (n_seg == 1) " segment" else " segments")
     vl <- rbind(vl, data.frame(x = s$gap_h, lab = lab)); ln$add(lab, "red", "solid")
   }
   if (one && !is.na(ts$suggested_h)) {
-    lab <- paste0("Suggested gap length (", format_duration(ts$suggested_h), ")")
+    lab <- paste0("Suggested (", format_duration(ts$suggested_h), ")")
     vl <- rbind(vl, data.frame(x = ts$suggested_h, lab = lab)); ln$add(lab, "black", "dashed")
   }
   if (nrow(vl) > 0) {
     p <- p + geom_vline(data = vl, aes(xintercept = x, colour = lab, linetype = lab),
                         linewidth = 0.8, key_glyph = "path") + ln$scales()
   }
-  cap <- paste0(if (!is_set(s$gap_h)) "No gap length set yet. ",
-                "The large group of bars on the left is the normal sampling. ",
-                "A good gap length lies in an empty space to the right of it.")
+  # (the tip on how to choose the gap length is in the README)
+  cap <- if (!is_set(s$gap_h)) "No gap length set: the tracks are not split."
   p + labs(x = "Time to next location (log scale)", y = "Number of time lags (log scale)",
-           title = paste0(if (one) tracks else ALL_TRACKS, "  -  resolution: ",
+           # the track is already shown in the dropdown above, so only the resolution
+           title = paste0("Resolution: ",
                           resolution_text(filter(res$track_stats, track %in% tracks))),
            caption = cap)
 }
@@ -570,10 +425,10 @@ plot_timeline <- function(res, tracks, s = NULL) {
     mutate(track = factor(track, levels = rev(tracks)))
   n_small <- sum(seg$small)
   # legend: one entry for the (alternating) segments, one for small segments
-  lab_small <- paste0(n_small, " small segment", if (n_small != 1) "s",
+  lab_small <- paste0("Small segment",
                       if (!is.null(s) && is_set(s$min_seg_n)) paste0(" (< ", s$min_seg_n, " locations)"))
   col_breaks <- c("0", if (n_small > 0) "small")
-  col_labels <- c("Segment (colours alternate)", if (n_small > 0) lab_small)
+  col_labels <- c("Segment", if (n_small > 0) lab_small)
   p <- ggplot(seg) +
     geom_segment(aes(x = start, xend = end, y = original_track_id, yend = original_track_id,
                      colour = col), linewidth = 4, key_glyph = "path") +
@@ -590,8 +445,7 @@ plot_timeline <- function(res, tracks, s = NULL) {
       guides(shape = guide_legend(order = 2))
   }
   p + labs(x = "Time (UTC)", y = NULL, title = "Segments",
-           caption = paste0("Each colour change is a split. ",
-                            "Many short pieces or red dots: the gap length is probably too small.")) +
+           caption = "Each colour change is a split.") +
     plot_theme() +
     theme(legend.box = "horizontal")
 }
@@ -610,14 +464,16 @@ plot_gap_lags <- function(res, g, window_h = GAP_WINDOW_H) {
     d <- d[!in_burst, ]
   }
   cap <- if (n_burst > 0)
-    paste0(n_burst, " time lags within bursts (shorter than ", format_duration(BURST_MAX_S / 3600),
-           ") are not shown.")
-  # date of the selected gap: as a label at the top of the shaded area and in the subtitle
+    paste0("Time lags within bursts (< ", format_duration(BURST_MAX_S / 3600), ") are not shown.")
+  # date of the selected gap: as a label at the top of the shaded area and in the title
   fmt <- function(t) format(t, "%Y-%m-%d %H:%M", tz = "UTC")
   y_lo <- min(d$lag_s) / 3600 / 2
   y_hi <- max(d$lag_s) / 3600 * 4   # room above the largest lag for the date label
-  sub <- sprintf("Selected gap: %s to %s UTC (%s, %s)", fmt(g$gap_start), fmt(g$gap_end),
-                 format_duration(g$duration_h), g$gap_type)
+  # one short title line; the end without the date if the gap ends on the same day
+  same_day <- format(g$gap_start, "%Y-%m-%d", tz = "UTC") == format(g$gap_end, "%Y-%m-%d", tz = "UTC")
+  gap_end_txt <- if (same_day) format(g$gap_end, "%H:%M", tz = "UTC") else fmt(g$gap_end)
+  title <- sprintf("%s: gap %s to %s (%s)", g$track, fmt(g$gap_start), gap_end_txt,
+                   format_duration(g$duration_h))
   ggplot(d, aes(time, lag_s / 3600)) +
     annotate("rect", xmin = g$gap_start, xmax = g$gap_end, ymin = y_lo, ymax = y_hi,
              alpha = 0.15, fill = "red") +
@@ -630,10 +486,8 @@ plot_gap_lags <- function(res, g, window_h = GAP_WINDOW_H) {
     scale_colour_manual(values = gap_colours) +
     guides(colour = guide_legend(override.aes = list(size = 4))) +
     scale_time_log10("y") +
-    labs(x = "Time (UTC)", y = "Time to next location (log scale)", colour = "Gap type",
-         title = sprintf("%s: time lags %s before and after the selected gap (shaded)",
-                         g$track, format_duration(window_h)),
-         subtitle = sub, caption = cap) +
+    labs(x = "Time (UTC)", y = "Time to next location (log scale)", colour = NULL,
+         title = title, caption = cap) +
     plot_theme()
 }
 
@@ -649,19 +503,27 @@ shinyModuleUserInterface <- function(id, label) {
     sidebarLayout(
       sidebarPanel(
         width = 3,
-        h4("Gap threshold"),
         tags$label("Split at gaps longer than"),
         fluidRow(
           column(5, numericInput(ns("gap_value"), NULL, value = NA, min = 0)),
           column(7, selectInput(ns("gap_unit"), NULL, choices = UNIT_LABELS, selected = "hours"))
         ),
-        helpText("The start value is calculated from the data. Use the plots in the 'Plots' tab to check it. Empty: the tracks are not split by gap length."),
+        helpText("Start value from the data. Empty: the tracks are not split."),
         checkboxInput(ns("ignore_scheduled"), "Do not split at scheduled (repeating, e.g. night-time) gaps",
                       value = TRUE),
-        hr(),
-        h4("Small segments"),
-        numericInput(ns("min_seg_n"), "Flag segments with fewer locations than (empty = no flag)",
-                     value = 5, min = 1, step = 1),
+        # rarely changed setting, folded away
+        # bold title with an arrow: right when folded, down when open
+        tags$style(HTML(paste0(
+          "#", ns("more"), " > summary { cursor: pointer; font-weight: bold; list-style: none; }",
+          "#", ns("more"), " > summary::-webkit-details-marker { display: none; }",
+          "#", ns("more"), " > summary::before { content: '\\25B6'; display: inline-block; width: 1.2em; }",
+          "#", ns("more"), "[open] > summary::before { content: '\\25BC'; }"))),
+        tags$details(
+          id = ns("more"),
+          tags$summary("More settings"),
+          numericInput(ns("min_seg_n"), "Flag segments with fewer locations than (empty = no flag)",
+                       value = 5, min = 1, step = 1)
+        ),
         hr(),
         actionButton(ns("apply"), "Apply Changes", class = "btn-primary btn-block"),
         uiOutput(ns("apply_msg")),
@@ -675,26 +537,18 @@ shinyModuleUserInterface <- function(id, label) {
         width = 9,
         uiOutput(ns("track_ui")),
         tabsetPanel(
-          id = ns("tabs"),
-          tabPanel("Overview", br(),
-                   helpText("One row per track. The 'Overview table (CSV)' download contains more columns."),
-                   shinycssloaders::withSpinner(DT::DTOutput(ns("overview_table")))),
-          tabPanel("Gaps", br(),
-                   h4("Gap list"),
-                   p(style = "font-weight: bold; color: #0072B2;",
-                     "The plot below the table shows the time lags around the selected gap (the first gap by default). Click another row to show that gap."),
-                   shinycssloaders::withSpinner(DT::DTOutput(ns("gap_table"))),
-                   uiOutput(ns("gap_plot_ui"))),
-          tabPanel("Plots", br(),
-                   div(style = "font-size: 17px;",
-                       tags$style(HTML(paste0("#", ns("plot_type"), " input[type=radio] { transform: scale(1.3); margin-right: 6px; }"))),
-                       radioButtons(ns("plot_type"), NULL, inline = FALSE, selected = "hist",
-                                    choices = c("Histogram of time lags" = "hist",
-                                                "Number of segments per gap length" = "curve"))),
-                   shinycssloaders::withSpinner(plotOutput(ns("gap_len_plot"), height = "62vh")),
+          id = ns("tabs"), selected = "gap_length",
+          # step 1: choose the gap length and see where the tracks are split
+          tabPanel("Gap length", value = "gap_length", br(),
+                   shinycssloaders::withSpinner(plotOutput(ns("hist_plot"), height = "55vh")),
                    hr(),
                    shinycssloaders::withSpinner(plotOutput(ns("timeline_plot"), height = "auto"),
-                                                proxy.height = "250px"))
+                                                proxy.height = "250px")),
+          # step 2: look closer at single gaps
+          tabPanel("Gaps", value = "gaps", br(),
+                   helpText("Click a row to see the time lags around the gap."),
+                   shinycssloaders::withSpinner(DT::DTOutput(ns("gap_table"))),
+                   uiOutput(ns("gap_plot_ui")))
         )
       )
     )
@@ -722,6 +576,17 @@ shinyModule <- function(input, output, session, data) {
   tstats0   <- base_track_stats(pts0)
   track_ids <- unique(pts0$track)
   logger.info(paste0("Input: ", nrow(data), " locations in ", length(track_ids), " tracks."))
+
+  ## ---- tabs: open on "Gap length" ----
+  # The open tab is not a setting, so it is not stored with the settings.
+  setBookmarkExclude("tabs")
+  # Settings stored by an earlier version of the App can contain a tab that no
+  # longer exists; then no tab would be shown, so the first tab is selected.
+  observeEvent(input$tabs, {
+    if (!input$tabs %in% c("gap_length", "gaps")) {
+      updateTabsetPanel(session, "tabs", selected = "gap_length")
+    }
+  })
 
   ## ---- track dropdown (only changes what is shown) ----
   output$track_ui <- renderUI({
@@ -781,11 +646,12 @@ shinyModule <- function(input, output, session, data) {
                                "No gap length set: the tracks are not split by gap length.")))
     }
     # warning if the gap length is close to the resolution of some tracks
-    n_close <- sum(res()$track_stats$close_to_res)
-    warn <- if (n_close > 0)
+    close <- res()$track_stats$track[res()$track_stats$close_to_res]
+    warn <- if (length(close) > 0)
       div(style = "color: #b35c00; margin-top: 8px;",
-          sprintf("For %d track(s) the gap length is less than %d x the resolution, so normal sampling breaks may be split (see 'Check' in the Overview).",
-                  n_close, WARN_RES_FACTOR))
+          sprintf("For %d track(s) the gap length is less than %d x the resolution, so normal sampling breaks may be split: %s",
+                  length(close), WARN_RES_FACTOR,
+                  paste(c(head(close, 3), if (length(close) > 3) "..."), collapse = ", ")))
     tagList(note, warn)
   })
 
@@ -807,13 +673,7 @@ shinyModule <- function(input, output, session, data) {
     out
   })
 
-  ## ---- Gaps tab ----
-  output$overview_table <- DT::renderDT({
-    DT::datatable(short_overview(filter(res()$track_summary, track %in% shown_tracks())),
-                  rownames = FALSE, selection = "none",
-                  options = list(pageLength = 25, scrollX = TRUE))
-  })
-
+  ## ---- Tab 2: Gaps ----
   gap_view <- reactive({
     filter(res()$gap_list, track %in% shown_tracks())
   })
@@ -836,7 +696,7 @@ shinyModule <- function(input, output, session, data) {
     win <- isolate(input$gap_window)
     if (is.null(win)) win <- GAP_WINDOW_H
     tagList(br(),
-            selectInput(ns("gap_window"), "Show before and after the gap", width = "250px",
+            selectInput(ns("gap_window"), "Time before and after the gap", width = "250px",
                         choices = GAP_WINDOW_CHOICES, selected = win),
             plotOutput(ns("gap_lags"), height = "350px"))
   })
@@ -850,31 +710,17 @@ shinyModule <- function(input, output, session, data) {
     plot_gap_lags(res(), g, gap_window_h())
   })
 
-  ## ---- Plots tab ----
-  curve_data <- reactive({
-    threshold_curve(pts0, tstats0, shown_tracks(), settings())
-  })
-  # second curve: segments if scheduled gaps were split (only needed if they are not split)
-  curve_alt <- reactive({
-    s <- settings()
-    if (!isTRUE(s$ignore_scheduled)) return(NULL)
-    s$ignore_scheduled <- FALSE
-    threshold_curve(pts0, tstats0, shown_tracks(), s)
-  })
-  # The drawn plot is kept for this session (bindCache): switching back to a plot type,
-  # track or setting that was already shown reuses the image instead of drawing it again.
-  output$gap_len_plot <- renderPlot({
-    if (identical(input$plot_type, "curve")) {
-      plot_threshold_curve(curve_data(), res(), shown_tracks(), settings(), curve_alt())
-    } else {
-      plot_lag_hist(res(), shown_tracks(), settings())
-    }
-  }) %>% bindCache(input$plot_type, shown_tracks(), settings(), cache = "session")
+  ## ---- Tab 1: Gap length ----
+  # The drawn plot is kept for this session (bindCache): switching back to a track
+  # or setting that was already shown reuses the image instead of drawing it again.
+  output$hist_plot <- renderPlot({
+    plot_lag_hist(res(), shown_tracks(), settings())
+  }) %>% bindCache(shown_tracks(), settings(), cache = "session")
   output$timeline_plot <- renderPlot({
     plot_timeline(res(), shown_tracks(), settings())
   }, height = function() 210 + 40 * length(shown_tracks()))  # short for one track, grows with more
-  # (no bindCache here: the timeline does not depend on the plot type, and replaying a
-  #  cached plot with a height that depends on the data can fail when it is resized)
+  # (no bindCache here: replaying a cached plot with a height that depends on the
+  #  data can fail when it is resized)
 
   ## ---- Downloads (always all tracks) ----
   write_csv_download <- function(df, file) {
