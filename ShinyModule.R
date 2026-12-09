@@ -15,7 +15,9 @@ library("ggplot2")
 ALL_TRACKS     <- "All tracks"  # dropdown entry that shows all tracks together
 SCHED_TOL_MIN  <- 60            # scheduled gaps: tolerance for start time of day and length (minutes)
 SCHED_MIN_PROP <- 0.5           # scheduled gaps: minimum share of tracking days with this gap
-GAP_WINDOW_H   <- 48            # hours shown before and after a selected gap
+SCHED_MAX_PATTERNS <- 3         # scheduled gaps: maximum number of daily patterns per track
+GAP_WINDOW_H   <- 48            # hours shown before and after a selected gap (default)
+GAP_WINDOW_CHOICES <- c("24 hours" = 24, "48 hours" = 48, "7 days" = 168, "1 month (30 days)" = 720)  # window selector
 BURST_MAX_S    <- 60            # time lags shorter than this can be fixes within one burst (seconds)
 BURST_MIN_PER_DAY <- 6          # bursts: at least this many longer lags per day on average
 WARN_RES_FACTOR <- 5            # warn if the gap length is less than this many times the resolution
@@ -111,23 +113,34 @@ format_resolution <- function(res_s, burst_s) {
 
 # Scheduled gaps of one track: gaps with a similar start time of day (UTC) and
 # a similar length, found on at least SCHED_MIN_PROP of the tracking days.
-# Only the most common pattern of the track is detected.
+# Several patterns per track are possible (e.g. a shorter break in the evening
+# and the night-time switch-off): the most common pattern is found first, its
+# gaps are removed, and the search is repeated on the remaining gaps, up to
+# SCHED_MAX_PATTERNS times. Returns the pattern number of each location
+# (1 = most common pattern), 0 if its gap is not scheduled.
 find_scheduled <- function(time, lag_s, candidate, span_days,
-                           tol_min = SCHED_TOL_MIN, min_prop = SCHED_MIN_PROP) {
-  out <- rep(FALSE, length(time))
-  idx <- which(candidate)
-  if (length(idx) < 2) return(out)
-  tod <- (as.numeric(time[idx]) %% 86400) / 60   # start time of day in minutes (UTC)
-  dur <- lag_s[idx] / 60                          # gap length in minutes
-  key <- paste(floor(tod / tol_min), floor(dur / tol_min))
-  top <- names(which.max(table(key)))
-  ref_tod <- stats::median(tod[key == top])
-  ref_dur <- stats::median(dur[key == top])
-  dtod <- abs(tod - ref_tod)
-  dtod <- pmin(dtod, 1440 - dtod)                 # wraps around midnight
-  match <- dtod <= tol_min & abs(dur - ref_dur) <= tol_min
-  n_days <- length(unique(as.Date(time[idx][match], tz = "UTC")))
-  if (n_days / max(span_days, 1) >= min_prop) out[idx[match]] <- TRUE
+                           tol_min = SCHED_TOL_MIN, min_prop = SCHED_MIN_PROP,
+                           max_patterns = SCHED_MAX_PATTERNS) {
+  out <- integer(length(time))
+  remaining <- candidate & !is.na(lag_s)
+  for (k in seq_len(max_patterns)) {
+    idx <- which(remaining)
+    if (length(idx) < 2) break
+    tod <- (as.numeric(time[idx]) %% 86400) / 60   # start time of day in minutes (UTC)
+    dur <- lag_s[idx] / 60                          # gap length in minutes
+    key <- paste(floor(tod / tol_min), floor(dur / tol_min))
+    top <- names(which.max(table(key)))
+    ref_tod <- stats::median(tod[key == top])
+    ref_dur <- stats::median(dur[key == top])
+    dtod <- abs(tod - ref_tod)
+    dtod <- pmin(dtod, 1440 - dtod)                 # wraps around midnight
+    match <- dtod <= tol_min & abs(dur - ref_dur) <= tol_min
+    n_days <- length(unique(as.Date(time[idx][match], tz = "UTC")))
+    # the most common remaining pattern is not regular enough: stop searching
+    if (n_days / max(span_days, 1) < min_prop) break
+    out[idx[match]] <- k
+    remaining[idx[match]] <- FALSE
+  }
   out
 }
 
@@ -156,10 +169,11 @@ detect_gaps <- function(pts, tstats, s) {
     left_join(select(tstats, track, threshold_s), by = "track") %>%
     mutate(long = !is.na(lag_s) & lag_s > threshold_s) %>%
     group_by(track) %>%
-    mutate(scheduled = find_scheduled(time, lag_s, long,
-                                      as.numeric(difftime(max(time), min(time), units = "days")))) %>%
+    mutate(sched_pattern = find_scheduled(time, lag_s, long,
+                                          as.numeric(difftime(max(time), min(time), units = "days")))) %>%
     ungroup() %>%
     mutate(
+      scheduled = sched_pattern > 0,
       split_after = long & !(scheduled & isTRUE(s$ignore_scheduled)),
       gap_type = case_when(
         long & scheduled & isTRUE(s$ignore_scheduled) ~ "scheduled (no split)",
@@ -183,18 +197,26 @@ detect_gaps <- function(pts, tstats, s) {
     ungroup() %>%
     mutate(segment_small = if (is_set(s$min_seg_n)) segment_n_locs < s$min_seg_n else FALSE)
 
-  gap_list <- pts %>%
+  # all gaps longer than the gap length (also scheduled gaps that do not split);
+  # used internally for the counts and the plots
+  all_gaps <- pts %>%
     filter(gap_type != "no gap") %>%
-    transmute(gap_id = row_number(), gap_type, row, track,
+    transmute(gap_type, sched_pattern, row, track,
               gap_start = time, gap_end = time + lag_s,
               duration_h = lag_s / 3600, distance_m = dist_m)
+
+  # gap list shown in the App and downloaded: only the gaps at which a track is split
+  gap_list <- all_gaps %>%
+    filter(gap_type != "scheduled (no split)") %>%
+    select(-sched_pattern) %>%
+    mutate(gap_id = row_number(), .before = 1)
 
   segment_table <- pts %>%
     group_by(segment_track_id, original_track_id = track, segment_nr) %>%
     summarise(start = min(time), end = max(time), n_locs = n(),
               small = first(segment_small), .groups = "drop")
 
-  gap_counts <- gap_list %>%
+  gap_counts <- all_gaps %>%
     group_by(track) %>%
     summarise(n_gaps         = n(),
               n_split        = sum(gap_type != "scheduled (no split)"),
@@ -220,7 +242,7 @@ detect_gaps <- function(pts, tstats, s) {
            n_segments, n_small)
 
   list(pts = pts, track_stats = tstats, track_summary = track_summary,
-       gap_list = gap_list, segment_table = segment_table)
+       gap_list = gap_list, all_gaps = all_gaps, segment_table = segment_table)
 }
 
 # Build the output move2 object. Location data: only the new track id
@@ -324,7 +346,7 @@ threshold_curve <- function(pts, tstats, tracks, s, n = CURVE_POINTS) {
       n_split <- sum(cand)
       if (isTRUE(s$ignore_scheduled) && sum(cand) >= 2) {
         n_split <- n_split - sum(find_scheduled(by_track[[t]]$time[cand], l[cand],
-                                                rep(TRUE, sum(cand)), span[[t]]))
+                                                rep(TRUE, sum(cand)), span[[t]]) > 0)
       }
       1 + n_split
     }, numeric(1)))
@@ -352,7 +374,7 @@ plot_threshold_curve <- function(cd, res, tracks, s, cd_alt = NULL) {
   ts    <- filter(res$track_stats, track %in% tracks)
   n_now <- sum(filter(res$track_summary, track %in% tracks)$n_segments)
   close <- WARN_RES_FACTOR * min(ts$res_s, na.rm = TRUE) / 3600
-  sched <- filter(res$gap_list, track %in% tracks,
+  sched <- filter(res$all_gaps, track %in% tracks,
                   gap_type %in% c("scheduled (no split)", "split (scheduled)"))
   show_alt <- nrow(sched) > 0 && !is.null(cd_alt)
   y_all <- c(cd$segments, if (show_alt) cd_alt$segments)
@@ -368,13 +390,28 @@ plot_threshold_curve <- function(cd, res, tracks, s, cd_alt = NULL) {
                       lab = paste0("Less than ", WARN_RES_FACTOR, " x the resolution (avoid)"))
   ar$add(areas$lab, "grey40", 0.12)
   if (nrow(sched) > 0) {
-    # lengths of the scheduled gaps (widened a little so a narrow range stays visible)
-    rng <- range(sched$duration_h)
-    len <- if (diff(rng) < 0.05 * rng[1]) format_duration(rng[1])
-           else paste(format_duration(rng[1]), "to", format_duration(rng[2]))
-    lab <- paste0(nrow(sched), " scheduled gaps (", len, "), ",
+    # one band per range of scheduled gap lengths: the ranges of the patterns
+    # (per track) are merged where they overlap, so e.g. an evening break of 1 h
+    # and a night-time switch-off of 6 h give two separate bands.
+    # Bands are widened a little so a narrow range stays visible.
+    pr <- sched %>%
+      group_by(track, sched_pattern) %>%
+      summarise(lo = min(duration_h) / 1.04, hi = max(duration_h) * 1.04, .groups = "drop") %>%
+      arrange(lo)
+    band <- cumsum(c(1, pr$lo[-1] > cummax(pr$hi)[-nrow(pr)]))
+    bands <- pr %>%
+      mutate(band = band) %>%
+      group_by(band) %>%
+      summarise(xmin = min(lo), xmax = max(hi), .groups = "drop")
+    len <- vapply(seq_len(nrow(bands)), function(i) {
+      d <- sched$duration_h[sched$duration_h >= bands$xmin[i] & sched$duration_h <= bands$xmax[i]]
+      rng <- range(d)
+      if (diff(rng) < 0.05 * rng[1]) format_duration(rng[1])
+      else paste(format_duration(rng[1]), "to", format_duration(rng[2]))
+    }, character(1))
+    lab <- paste0(nrow(sched), " scheduled gaps (", paste(len, collapse = "; "), "), ",
                   if (isTRUE(s$ignore_scheduled)) "not split" else "split")
-    areas <- rbind(areas, data.frame(xmin = rng[1] / 1.04, xmax = rng[2] * 1.04,
+    areas <- rbind(areas, data.frame(xmin = bands$xmin, xmax = bands$xmax,
                                      ymin = y_lo, ymax = y_hi, lab = lab))
     ar$add(lab, "#0072B2", 0.2)
   }
@@ -482,7 +519,7 @@ plot_lag_hist <- function(res, tracks, s) {
 
   one <- length(tracks) == 1
   ts  <- filter(res$track_summary, track %in% tracks)
-  gl  <- filter(res$gap_list, track %in% tracks)
+  gl  <- filter(res$all_gaps, track %in% tracks)
   n_sched_ns <- sum(gl$gap_type == "scheduled (no split)")
   y_max <- max(b$ymax)
   p <- ggplot(b) +
@@ -528,7 +565,7 @@ plot_timeline <- function(res, tracks, s = NULL) {
     mutate(original_track_id = factor(original_track_id, levels = rev(tracks)),
            # alternating blue shades; small segments in red
            col = ifelse(small, "small", as.character(segment_nr %% 2)))
-  sch <- filter(res$gap_list, track %in% tracks,
+  sch <- filter(res$all_gaps, track %in% tracks,
                 gap_type %in% c("scheduled (no split)", "split (scheduled)")) %>%
     mutate(track = factor(track, levels = rev(tracks)))
   n_small <- sum(seg$small)
@@ -563,18 +600,40 @@ plot_timeline <- function(res, tracks, s = NULL) {
 plot_gap_lags <- function(res, g, window_h = GAP_WINDOW_H) {
   d <- filter(res$pts, track == g$track, !is.na(lag_s), lag_s > 0,
               time >= g$gap_start - window_h * 3600, time <= g$gap_end + window_h * 3600)
+  # tracks recorded in bursts: the lags within a burst (shorter than BURST_MAX_S)
+  # are left out, otherwise they fill most of the plot and hide the gaps
+  bursts <- !is.na(filter(res$track_stats, track == g$track)$burst_s[1])
+  n_burst <- 0
+  if (bursts) {
+    in_burst <- d$lag_s < BURST_MAX_S & d$gap_type == "no gap"   # gaps are always kept
+    n_burst <- sum(in_burst)
+    d <- d[!in_burst, ]
+  }
+  cap <- if (n_burst > 0)
+    paste0(n_burst, " time lags within bursts (shorter than ", format_duration(BURST_MAX_S / 3600),
+           ") are not shown.")
+  # date of the selected gap: as a label at the top of the shaded area and in the subtitle
+  fmt <- function(t) format(t, "%Y-%m-%d %H:%M", tz = "UTC")
+  y_lo <- min(d$lag_s) / 3600 / 2
+  y_hi <- max(d$lag_s) / 3600 * 4   # room above the largest lag for the date label
+  sub <- sprintf("Selected gap: %s to %s UTC (%s, %s)", fmt(g$gap_start), fmt(g$gap_end),
+                 format_duration(g$duration_h), g$gap_type)
   ggplot(d, aes(time, lag_s / 3600)) +
-    annotate("rect", xmin = g$gap_start, xmax = g$gap_end,
-             ymin = min(d$lag_s) / 3600 / 2, ymax = max(d$lag_s) / 3600 * 2,
+    annotate("rect", xmin = g$gap_start, xmax = g$gap_end, ymin = y_lo, ymax = y_hi,
              alpha = 0.15, fill = "red") +
     geom_line(colour = "#9ECAE1", linewidth = 0.5) +   # light blue, so the points stand out
     # the gaps (all types except "no gap") are drawn larger so they stand out
     geom_point(aes(colour = gap_type), size = ifelse(d$gap_type == "no gap", 1.5, 4.5)) +
+    # drawn after the points, so it stays readable
+    annotate("label", x = g$gap_start, y = y_hi, label = fmt(g$gap_start), vjust = 1,
+             size = PLOT_TEXT_SIZE / 3.5, colour = "#B2182B", fill = "white") +
     scale_colour_manual(values = gap_colours) +
     guides(colour = guide_legend(override.aes = list(size = 4))) +
     scale_time_log10("y") +
     labs(x = "Time (UTC)", y = "Time to next location (log scale)", colour = "Gap type",
-         title = sprintf("%s: time lags %d h before and after the selected gap (shaded)", g$track, window_h)) +
+         title = sprintf("%s: time lags %s before and after the selected gap (shaded)",
+                         g$track, format_duration(window_h)),
+         subtitle = sub, caption = cap) +
     plot_theme()
 }
 
@@ -773,12 +832,22 @@ shinyModule <- function(input, output, session, data) {
   })
   output$gap_plot_ui <- renderUI({
     req(selected_gap())
-    tagList(br(), plotOutput(ns("gap_lags"), height = "350px"))
+    # keep the chosen window when another gap is selected (this UI is drawn again)
+    win <- isolate(input$gap_window)
+    if (is.null(win)) win <- GAP_WINDOW_H
+    tagList(br(),
+            selectInput(ns("gap_window"), "Show before and after the gap", width = "250px",
+                        choices = GAP_WINDOW_CHOICES, selected = win),
+            plotOutput(ns("gap_lags"), height = "350px"))
+  })
+  gap_window_h <- reactive({
+    w <- suppressWarnings(as.numeric(input$gap_window))
+    if (length(w) == 1 && !is.na(w)) w else GAP_WINDOW_H
   })
   output$gap_lags <- renderPlot({
     g <- selected_gap()
     req(g)
-    plot_gap_lags(res(), g)
+    plot_gap_lags(res(), g, gap_window_h())
   })
 
   ## ---- Plots tab ----
